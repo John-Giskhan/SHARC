@@ -483,13 +483,28 @@ void SharcAddVoxelData(in SharcParameters sharcParameters, HashGridIndex hashGri
     int4 scaledLuminanceSH = int4(scaledSample.luminanceSH * sharcParameters.radianceScale);
     int2 scaledChromaL0 = int2(scaledSample.chromaL0 * sharcParameters.radianceScale);
 
-    if (scaledLuminanceSH.x != 0) InterlockedAdd(BUFFER_AT_OFFSET(sharcParameters.accumulationBuffer, hashGridIndex).data.x, scaledLuminanceSH.x);
-    if (scaledLuminanceSH.y != 0) InterlockedAdd(BUFFER_AT_OFFSET(sharcParameters.accumulationBuffer, hashGridIndex).data.y, scaledLuminanceSH.y);
-    if (scaledLuminanceSH.z != 0) InterlockedAdd(BUFFER_AT_OFFSET(sharcParameters.accumulationBuffer, hashGridIndex).data.z, scaledLuminanceSH.z);
-    if (scaledLuminanceSH.w != 0) InterlockedAdd(BUFFER_AT_OFFSET(sharcParameters.accumulationBuffer, hashGridIndex).data.w, scaledLuminanceSH.w);
-    if (scaledChromaL0.x != 0) InterlockedAdd(BUFFER_AT_OFFSET(sharcParameters.accumulationBuffer, hashGridIndex).dataExt.x, scaledChromaL0.x);
-    if (scaledChromaL0.y != 0) InterlockedAdd(BUFFER_AT_OFFSET(sharcParameters.accumulationBuffer, hashGridIndex).dataExt.y, scaledChromaL0.y);
+    // ===================== [Realtime-Cascades patch] =====================
+    int prevSH0 = 0, prevSH1 = 0, prevSH2 = 0, prevSH3 = 0;
+    int prevC0 = 0, prevC1 = 0;
+    if (scaledLuminanceSH.x != 0) InterlockedAdd(BUFFER_AT_OFFSET(sharcParameters.accumulationBuffer, hashGridIndex).data.x, scaledLuminanceSH.x, prevSH0);
+    if (scaledLuminanceSH.y != 0) InterlockedAdd(BUFFER_AT_OFFSET(sharcParameters.accumulationBuffer, hashGridIndex).data.y, scaledLuminanceSH.y, prevSH1);
+    if (scaledLuminanceSH.z != 0) InterlockedAdd(BUFFER_AT_OFFSET(sharcParameters.accumulationBuffer, hashGridIndex).data.z, scaledLuminanceSH.z, prevSH2);
+    if (scaledLuminanceSH.w != 0) InterlockedAdd(BUFFER_AT_OFFSET(sharcParameters.accumulationBuffer, hashGridIndex).data.w, scaledLuminanceSH.w, prevSH3);
+    if (scaledChromaL0.x != 0) InterlockedAdd(BUFFER_AT_OFFSET(sharcParameters.accumulationBuffer, hashGridIndex).dataExt.x, scaledChromaL0.x, prevC0);
+    if (scaledChromaL0.y != 0) InterlockedAdd(BUFFER_AT_OFFSET(sharcParameters.accumulationBuffer, hashGridIndex).dataExt.y, scaledChromaL0.y, prevC1);
     if (sampleData != 0) InterlockedAdd(BUFFER_AT_OFFSET(sharcParameters.accumulationBuffer, hashGridIndex).dataExt.z, int(sampleData));
+    const int intMax = 2147483647;
+    const int intMin = -2147483647 - 1;
+    bool shWrapped =
+        ((scaledLuminanceSH.x > 0) ? (prevSH0 > intMax - scaledLuminanceSH.x) : (prevSH0 < intMin - scaledLuminanceSH.x)) ||
+        ((scaledLuminanceSH.y > 0) ? (prevSH1 > intMax - scaledLuminanceSH.y) : (prevSH1 < intMin - scaledLuminanceSH.y)) ||
+        ((scaledLuminanceSH.z > 0) ? (prevSH2 > intMax - scaledLuminanceSH.z) : (prevSH2 < intMin - scaledLuminanceSH.z)) ||
+        ((scaledLuminanceSH.w > 0) ? (prevSH3 > intMax - scaledLuminanceSH.w) : (prevSH3 < intMin - scaledLuminanceSH.w)) ||
+        ((scaledChromaL0.x > 0) ? (prevC0 > intMax - scaledChromaL0.x) : (prevC0 < intMin - scaledChromaL0.x)) ||
+        ((scaledChromaL0.y > 0) ? (prevC1 > intMax - scaledChromaL0.y) : (prevC1 < intMin - scaledChromaL0.y));
+    if (shWrapped)
+        InterlockedOr(BUFFER_AT_OFFSET(sharcParameters.accumulationBuffer, hashGridIndex).dataExt.z, intMin);
+    // =================== [/Realtime-Cascades patch] ======================
 #else // !SHARC_ENABLE_SH_ENCODING
     uint3 scaledRadiance = uint3(sampleValue * sampleWeight * sharcParameters.radianceScale);
 
@@ -849,7 +864,16 @@ void SharcResolveEntry(uint entryIndex, SharcParameters sharcParameters, SharcRe
     SharcAccumulationData accumulatedData = BUFFER_AT_OFFSET(sharcParameters.accumulationBuffer, entryIndex);
 
     // ======================= [Realtime-Cascades patch] =======================
-#if !SHARC_ENABLE_SH_ENCODING
+#if SHARC_ENABLE_SH_ENCODING
+    if (accumulatedData.dataExt.z < 0)
+    {
+        SharcAccumulationData poisonedZero;
+        poisonedZero.data = int4(0, 0, 0, 0);
+        poisonedZero.dataExt = int4(0, 0, 0, 0);
+        BUFFER_AT_OFFSET(sharcParameters.accumulationBuffer, entryIndex) = poisonedZero;
+        accumulatedData = poisonedZero;
+    }
+#else // !SHARC_ENABLE_SH_ENCODING
     if ((accumulatedData.data.w & SHARC_ACCUM_POISON_BIT) != 0u)
     {
         SharcAccumulationData poisonedZero;
@@ -857,7 +881,7 @@ void SharcResolveEntry(uint entryIndex, SharcParameters sharcParameters, SharcRe
         BUFFER_AT_OFFSET(sharcParameters.accumulationBuffer, entryIndex) = poisonedZero;
         accumulatedData.data = uint4(0, 0, 0, 0);
     }
-#endif // !SHARC_ENABLE_SH_ENCODING
+#endif // SHARC_ENABLE_SH_ENCODING
     // ===================== [/Realtime-Cascades patch] ========================
 
     SharcPackedData resolvedData = BUFFER_AT_OFFSET(sharcParameters.resolvedBuffer, entryIndex);
